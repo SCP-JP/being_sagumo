@@ -1,0 +1,20 @@
+name: Daily upstream sync
+
+on:
+  schedule:
+    - cron: '17 18 * * *' # 毎日 03:17 JST
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Sync from personal repository
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh repo sync "${{ github.repository }}" \
+            --branch main
