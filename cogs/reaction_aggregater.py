@@ -1,7 +1,6 @@
 import asyncio
 import logging
-from datetime import timedelta
-from zoneinfo import ZoneInfo
+from datetime import datetime, timedelta
 
 import discord
 from discord import app_commands
@@ -10,14 +9,15 @@ from discord.ext.menus import ListPageSource, MenuPages
 from sqlalchemy.sql.elements import Null
 
 from .utils.common import CommonUtil
+from .utils.dm_notification_role_manager import DMNotificationRoleManager
 from .utils.reaction_aggregation_manager import AggregationManager, ReactionParameter
+from .utils.remind_schedule import calc_next_remind_at
 from .utils.setting_manager import SettingManager
-
 
 c = CommonUtil()
 logger = logging.getLogger("discord")
 
-target_value_dict = {}
+target_value_dict: dict[str, int] = {}
 
 
 async def app_has_bot_manager(interaction: discord.Interaction) -> bool:
@@ -69,8 +69,9 @@ class ReactionList(ListPageSource):
 
             target = " ".join(
                 [
-                    f"{c.return_member_or_role(self.ctx.guild, id).mention}"
+                    target.mention
                     for id in reaction.ping_id
+                    if (target := c.get_member_or_role(self.ctx.guild, id)) is not None
                 ]
             )
 
@@ -94,29 +95,31 @@ class ReactionList(ListPageSource):
 
         return embed
 
-    async def format_page(self, menu, entries):
+    async def format_page(self, menu, page):
         """
         fields = []
 
         for entry in entries:
             fields.append((entry.brief, syntax(entry)))
         """
-        return await self.write_page(menu, entries)
+        return await self.write_page(menu, page)
 
 
 class Select(discord.ui.RoleSelect):
-    def __init__(self):
+    def __init__(self, cog):
         super().__init__(
             placeholder="対象を選択してください", min_values=0, max_values=25
         )
         self.aggregation_mng = AggregationManager()
+        self.cog = cog
 
     async def callback(self, interaction: discord.Interaction):
-        if self.view is None:
+        if not isinstance(self.view, SelectView) or self.view.message is None:
             return
         # select menuを無効にする
         for item in self.view.children:
-            item.disabled = True
+            if isinstance(item, (discord.ui.Button, discord.ui.Select)):
+                item.disabled = True
         await self.view.message.edit(view=self.view)
 
         if isinstance(interaction.message, discord.Message):
@@ -124,11 +127,11 @@ class Select(discord.ui.RoleSelect):
 
         target_value = target_value_dict.pop(self.custom_id)
         if target_value is None:
-            logger.warn("target_value is None")
+            logger.warning("target_value is None")
             return
 
         if interaction.guild is None:
-            logger.warn("guild is None")
+            logger.warning("guild is None")
             return
 
         # self.valuesから自分自身を除いたidのリストを作成
@@ -162,15 +165,11 @@ class Select(discord.ui.RoleSelect):
         now = discord.utils.utcnow()
 
         if interaction.guild is None:
-            logger.warn("interaction.guild is None")
+            logger.warning("interaction.guild is None")
             return
 
         if interaction.channel is None:
-            logger.warn("interaction.channel is None")
-            return
-
-        if self.view is None:
-            logger.warn("self.view is None")
+            logger.warning("interaction.channel is None")
             return
 
         await self.aggregation_mng.register_aggregation(
@@ -183,21 +182,32 @@ class Select(discord.ui.RoleSelect):
             created_at=now,
             ping_id=insert_roles_str,
         )
+
+        # DM送信処理
+        if self.cog:
+            await self.cog.send_dm_notifications(
+                guild=interaction.guild,
+                channel=interaction.channel,
+                message_id=msg.id,
+                target_value=target_value,
+            )
 
 
 class PersonalSelect(discord.ui.UserSelect):
-    def __init__(self):
+    def __init__(self, cog):
         super().__init__(
             placeholder="対象を選択してください", min_values=0, max_values=25
         )
         self.aggregation_mng = AggregationManager()
+        self.cog = cog
 
     async def callback(self, interaction: discord.Interaction):
-        if self.view is None:
+        if not isinstance(self.view, PersonalSelectView) or self.view.message is None:
             return
         # select menuを無効にする
         for item in self.view.children:
-            item.disabled = True
+            if isinstance(item, (discord.ui.Button, discord.ui.Select)):
+                item.disabled = True
         await self.view.message.edit(view=self.view)
 
         if isinstance(interaction.message, discord.Message):
@@ -205,11 +215,11 @@ class PersonalSelect(discord.ui.UserSelect):
 
         target_value = target_value_dict.pop(self.custom_id)
         if target_value is None:
-            logger.warn("target_value is None")
+            logger.warning("target_value is None")
             return
 
         if interaction.guild is None:
-            logger.warn("guild is None")
+            logger.warning("guild is None")
             return
 
         # self.valuesから自分自身を除いたidのリストを作成
@@ -243,15 +253,11 @@ class PersonalSelect(discord.ui.UserSelect):
         now = discord.utils.utcnow()
 
         if interaction.guild is None:
-            logger.warn("interaction.guild is None")
+            logger.warning("interaction.guild is None")
             return
 
         if interaction.channel is None:
-            logger.warn("interaction.channel is None")
-            return
-
-        if self.view is None:
-            logger.warn("self.view is None")
+            logger.warning("interaction.channel is None")
             return
 
         await self.aggregation_mng.register_aggregation(
@@ -264,19 +270,32 @@ class PersonalSelect(discord.ui.UserSelect):
             created_at=now,
             ping_id=insert_roles_str,
         )
+        # DM送信処理
+        if self.cog:
+            await self.cog.send_dm_notifications(
+                guild=interaction.guild,
+                channel=interaction.channel,
+                message_id=msg.id,
+                target_value=target_value,
+            )
 
 
 class SelectView(discord.ui.View):
-    def __init__(self):
+    def __init__(self, cog):
         super().__init__(timeout=120)
-        self.add_item(Select())
+        self.message: discord.InteractionMessage | None = None
+        self.select = Select(cog)
+        self.add_item(self.select)
 
     async def on_timeout(self):
         # タイムアウトしたら消す
         for item in self.children:
-            item.disabled = True  # type: ignore
+            if isinstance(item, (discord.ui.Button, discord.ui.Select)):
+                item.disabled = True
+        if self.message is None:
+            return
         try:
-            await self.message.edit(view=self)  # type: ignore
+            await self.message.edit(view=self)
         except discord.NotFound:
             pass
 
@@ -285,10 +304,10 @@ class SelectView(discord.ui.View):
         if interaction.message is None:
             return False
 
-        if interaction.message.interaction is None:
+        if interaction.message.interaction_metadata is None:
             return False
 
-        if interaction.user != interaction.message.interaction.user:
+        if interaction.user != interaction.message.interaction_metadata.user:
             raise NotSameUserError("実行者と選択者が違います")
 
         return True
@@ -304,22 +323,24 @@ class SelectView(discord.ui.View):
         if not isinstance(interaction.channel, discord.abc.Messageable):
             return
         await interaction.channel.send(f"エラーが発生しました。{error}")
-
-    async def wait(self):
-        print("wait")
 
 
 class PersonalSelectView(discord.ui.View):
-    def __init__(self):
+    def __init__(self, cog):
         super().__init__(timeout=120)
-        self.add_item(PersonalSelect())
+        self.message: discord.InteractionMessage | None = None
+        self.select = PersonalSelect(cog)
+        self.add_item(self.select)
 
     async def on_timeout(self):
         # タイムアウトしたら消す
         for item in self.children:
-            item.disabled = True  # type: ignore
+            if isinstance(item, (discord.ui.Button, discord.ui.Select)):
+                item.disabled = True
+        if self.message is None:
+            return
         try:
-            await self.message.edit(view=self)  # type: ignore
+            await self.message.edit(view=self)
         except discord.NotFound:
             pass
 
@@ -347,9 +368,6 @@ class PersonalSelectView(discord.ui.View):
         if not isinstance(interaction.channel, discord.abc.Messageable):
             return
         await interaction.channel.send(f"エラーが発生しました。{error}")
-
-    async def wait(self):
-        print("wait")
 
 
 class Confirm(discord.ui.View):
@@ -382,6 +400,7 @@ class ReactionAggregator(commands.Cog):
 
         self.setting_mng = SettingManager()
         self.aggregation_mng = AggregationManager()
+        self.dm_notification_mng = DMNotificationRoleManager()
 
         self.reaction_reminder.stop()
         self.reaction_reminder.start()
@@ -425,12 +444,45 @@ class ReactionAggregator(commands.Cog):
         except discord.NotFound:
             pass
 
+    async def sanitize_reaction_targets(
+        self, guild: discord.Guild, reaction: ReactionParameter
+    ) -> ReactionParameter | None:
+        """削除済みの対象IDを除去し、対象がなくなった集計を終了する。"""
+        if len(reaction.ping_id) == 0:
+            return reaction
+
+        valid_ids = []
+        for id in reaction.ping_id:
+            if c.get_member_or_role(guild, id) is None:
+                logger.warning(
+                    f"集計対象のIDが存在しないため除去します。message_id={reaction.message_id} guild_id={reaction.guild_id} target_id={id}"
+                )
+            else:
+                valid_ids.append(id)
+
+        if valid_ids == reaction.ping_id:
+            return reaction
+
+        await self.aggregation_mng.set_value_to_ping_id(reaction.message_id, valid_ids)
+        reaction.ping_id = valid_ids
+
+        if len(valid_ids) == 0:
+            logger.warning(
+                f"集計対象がすべて削除されたため集計を終了します。message_id={reaction.message_id} guild_id={reaction.guild_id}"
+            )
+            await self.aggregation_mng.remove_aggregation(reaction.message_id)
+            await self.change_delete_msg(reaction.channel_id, reaction.message_id)
+            return None
+
+        return reaction
+
     @commands.Cog.listener()
     async def on_ready(self):
-        """on_ready時に発火する関数"""
-        await self.aggregation_mng.create_table()
-        await self.setting_mng.create_table()
+        """on_ready時に発火する関数
 
+        create_table系はreaction_reminder.before_loopに一本化している
+        （on_ready・before_loopの双方から呼ぶとALTER TABLEが競合するため）。
+        """
         await self.bot.tree.sync()
 
     @commands.Cog.listener()
@@ -439,8 +491,84 @@ class ReactionAggregator(commands.Cog):
             logger.warning("reaction_reminder is not running!")
             self.reaction_reminder.start()
 
+    async def send_dm_notifications(
+        self,
+        guild: discord.Guild,
+        channel: discord.abc.GuildChannel | discord.abc.PrivateChannel | None,
+        message_id: int,
+        target_value: int,
+    ) -> None:
+        """リアクション集計開始時にDM通知を送信する関数
+
+        Args:
+            guild: discord.Guild オブジェクト
+            channel: チャンネルオブジェクト
+            message_id: メッセージID
+            target_value: 目標値
+        """
+        enabled_role_ids = (
+            await self.dm_notification_mng.get_enabled_dm_notification_roles(guild.id)
+        )
+        if not enabled_role_ids:
+            return
+
+        channel_id = getattr(channel, "id", None)
+        if channel_id is None:
+            return
+
+        url = f"https://discord.com/channels/{guild.id}/{channel_id}/{message_id}"
+        channel_name = (
+            channel.name
+            if isinstance(channel, (discord.TextChannel, discord.Thread))
+            else "不明"
+        )
+
+        sent_users = set()
+        for role_id in enabled_role_ids:
+            role = guild.get_role(role_id)
+            if role is None:
+                continue
+
+            for member in role.members:
+                if member.bot or member.id in sent_users:
+                    continue
+
+                sent_users.add(member.id)
+                try:
+                    embed = discord.Embed(
+                        title="リアクション集計が開始されました",
+                        color=0x0088FF,
+                    )
+                    embed.add_field(name="サーバー", value=guild.name, inline=False)
+                    embed.add_field(name="チャンネル", value=channel_name, inline=False)
+                    embed.add_field(
+                        name="目標数", value=str(target_value), inline=False
+                    )
+                    embed.add_field(
+                        name="リンク", value=f"[ここをクリック]({url})", inline=False
+                    )
+
+                    await member.send(embed=embed)
+                except discord.Forbidden:
+                    logger.warning(f"DM送信失敗: {member.name} (権限不足)")
+                except Exception as e:
+                    logger.warning(f"DM送信失敗: {member.name} ({e})")
+                finally:
+                    await asyncio.sleep(0.1)
+
     async def judge_and_notice(self, message_id: int):
         reaction_data = await self.aggregation_mng.get_aggregation(message_id)
+        if reaction_data is None:
+            return
+
+        guild = self.bot.get_guild(reaction_data.guild_id)
+        if guild is None:
+            logger.warning(
+                f"guild is None @judge_and_notice guild_id={reaction_data.guild_id}"
+            )
+            return
+
+        reaction_data = await self.sanitize_reaction_targets(guild, reaction_data)
         if reaction_data is None:
             return
 
@@ -454,10 +582,9 @@ class ReactionAggregator(commands.Cog):
             and reaction_data.notified_at is None
         ):
             channel = self.bot.get_channel(reaction_data.channel_id)
-            guild = self.bot.get_guild(reaction_data.guild_id)
-            if channel is None or guild is None:
+            if channel is None:
                 logger.warning(
-                    f"channel or guild is None. channel_id: {reaction_data.channel_id}, guild_id: {reaction_data.guild_id}"
+                    f"channel is None. channel_id: {reaction_data.channel_id}, guild_id: {reaction_data.guild_id}"
                 )
                 return
 
@@ -469,7 +596,9 @@ class ReactionAggregator(commands.Cog):
             url = c.get_msg_url_from_reaction(reaction_data)
 
             roles = [
-                c.return_member_or_role(guild, id).name for id in reaction_data.ping_id
+                target.name
+                for id in reaction_data.ping_id
+                if (target := c.get_member_or_role(guild, id)) is not None
             ]
 
             if len(roles) == 0:
@@ -504,7 +633,7 @@ class ReactionAggregator(commands.Cog):
             try:
                 await channel.send(f"{author_mention}", embed=embed)
             except discord.Forbidden:
-                logger.warn(
+                logger.warning(
                     f"send message is forbidden. channel_id: {channel}, guild_id: {guild}"
                 )
                 return
@@ -537,11 +666,11 @@ class ReactionAggregator(commands.Cog):
         if target_value <= 0:
             await interaction.response.send_message("引数を正しく入力してください")
             return
-        view = SelectView()
+        view = SelectView(self)
         await interaction.response.send_message("対象を選択してください", view=view)
 
-        view.message = await interaction.original_response()  # type: ignore
-        target_value_dict[view.children[0].custom_id] = target_value  # type: ignore
+        view.message = await interaction.original_response()
+        target_value_dict[view.select.custom_id] = target_value
 
     @count.error
     async def count_error(self, interaction: discord.Interaction, error: Exception):
@@ -568,11 +697,11 @@ class ReactionAggregator(commands.Cog):
         if target_value <= 0:
             await interaction.response.send_message("引数を正しく入力してください")
             return
-        view = PersonalSelectView()
+        view = PersonalSelectView(self)
         await interaction.response.send_message("対象を選択してください", view=view)
 
-        view.message = await interaction.original_response()  # type: ignore
-        target_value_dict[view.children[0].custom_id] = target_value  # type: ignore
+        view.message = await interaction.original_response()
+        target_value_dict[view.select.custom_id] = target_value
 
     @personal_count.error
     async def personal_count_error(
@@ -598,7 +727,7 @@ class ReactionAggregator(commands.Cog):
             all (bool, optional): 終了済みの集計も表示するかどうか. Defaults to False.
         """
         if interaction.guild is None:
-            logger.warn("guild is None @list_reaction")
+            logger.warning("guild is None @list_reaction")
             return
 
         reaction_list_of_guild = await self.aggregation_mng.get_guild_list(
@@ -608,6 +737,15 @@ class ReactionAggregator(commands.Cog):
         if reaction_list_of_guild is None:
             await interaction.response.send_message("集計中のリアクションはありません")
             return
+
+        sanitized_reactions = []
+        for reaction in reaction_list_of_guild:
+            sanitized_reaction = await self.sanitize_reaction_targets(
+                interaction.guild, reaction
+            )
+            if sanitized_reaction is not None:
+                sanitized_reactions.append(sanitized_reaction)
+        reaction_list_of_guild = sanitized_reactions
 
         if not all:
             reaction_list_of_guild = [
@@ -638,7 +776,7 @@ class ReactionAggregator(commands.Cog):
         try:
             await interaction.channel.send(f"エラーが発生しました。{error}")
         except discord.Forbidden:
-            logger.warn(
+            logger.warning(
                 f"send message is forbidden. channel_id: {interaction.channel}, guild_id: {interaction.guild}"
             )
 
@@ -665,7 +803,7 @@ class ReactionAggregator(commands.Cog):
 
         if await self.aggregation_mng.is_exist(message_id):
             if interaction.channel is None:
-                logger.warn("interaction.channel is None @remove_reaction")
+                logger.warning("interaction.channel is None @remove_reaction")
                 return
 
             view = Confirm()
@@ -740,7 +878,7 @@ class ReactionAggregator(commands.Cog):
         msg = await interaction.original_response()
 
         if interaction.guild is None:
-            logger.warn("guild is None @add_role")
+            logger.warning("guild is None @add_role")
             return
 
         for member in target_members:
@@ -780,7 +918,7 @@ class ReactionAggregator(commands.Cog):
         await interaction.channel.send(f"エラーが発生しました。{error}")
 
     @app_commands.command(name="register_manage_role")
-    @app_commands.default_permissions(manage_guild=True)
+    @app_commands.default_permissions()
     @app_commands.guild_only()
     async def register_manage_role(
         self,
@@ -797,7 +935,7 @@ class ReactionAggregator(commands.Cog):
         """
 
         if interaction.guild is None:
-            logger.warn("guild is None @sagumo_initialization")
+            logger.warning("guild is None @sagumo_initialization")
             return
 
         if await self.setting_mng.is_exist(interaction.guild.id):
@@ -834,7 +972,7 @@ class ReactionAggregator(commands.Cog):
         await interaction.channel.send(f"エラーが発生しました。{error}")
 
     @app_commands.command(name="show_manage_role")
-    @app_commands.default_permissions(manage_guild=True)
+    @app_commands.default_permissions()
     @app_commands.guild_only()
     async def show_manage_role(self, interaction: discord.Interaction):
         """bot管理者とbot使用者を表示するコマンド
@@ -843,7 +981,7 @@ class ReactionAggregator(commands.Cog):
             interaction (discord.Interaction): interaction
         """
         if interaction.guild is None:
-            logger.warn("guild is None @sagumo_initialization")
+            logger.warning("guild is None @sagumo_initialization")
             return
 
         if guild_setting := await self.setting_mng.get_guild(interaction.guild.id):
@@ -889,6 +1027,14 @@ class ReactionAggregator(commands.Cog):
             reaction.message_id
         ):
             message_id = reaction.message_id
+            guild = self.bot.get_guild(reaction_data.guild_id)
+            if guild is None:
+                logger.warning("guild is None @on_raw_reaction_add")
+                return
+
+            reaction_data = await self.sanitize_reaction_targets(guild, reaction_data)
+            if reaction_data is None:
+                return
 
             member_role_ids = [role.id for role in reaction.member.roles]
             member_role_ids.append(reaction.user_id)
@@ -915,10 +1061,9 @@ class ReactionAggregator(commands.Cog):
                         )
                     except discord.Forbidden:
                         await channel.send("リアクションの除去に失敗しました.")
-                    notify_msg = await channel.send(
+                    await channel.send(
                         f"{reaction.member.mention} 権限無しのリアクションは禁止です！"
                     )
-                    # await self.delete_after(notify_msg)
                     return
 
             # messageについてるリアクションを、matteとそれ以外に分ける
@@ -970,17 +1115,21 @@ class ReactionAggregator(commands.Cog):
             message = await channel.fetch_message(message_id)
 
             if guild is None:
-                logger.warn("guild is None @on_raw_reaction_remove")
+                logger.warning("guild is None @on_raw_reaction_remove")
+                return
+
+            reaction_data = await self.sanitize_reaction_targets(guild, reaction_data)
+            if reaction_data is None:
                 return
 
             remove_usr = guild.get_member(reaction.user_id)
             if remove_usr is None:
-                logger.warn("remove_usr is None @on_raw_reaction_remove")
+                logger.warning("remove_usr is None @on_raw_reaction_remove")
                 return
 
             channel = self.bot.get_channel(reaction.channel_id)
             if not isinstance(channel, discord.abc.Messageable):
-                logger.warn("channel is not TextChannel @on_raw_reaction_remove")
+                logger.warning("channel is not TextChannel @on_raw_reaction_remove")
                 return
 
             member_role_ids = [role.id for role in remove_usr.roles]
@@ -1042,9 +1191,11 @@ class ReactionAggregator(commands.Cog):
                 await self.change_delete_msg(reaction.channel_id, reaction.message_id)
 
     async def remind(self) -> None:
-        """リマインドを行う関数"""
+        """リマインドを行う関数
 
-        # 12h, 24h, 以後24h間隔が個人的には理想です
+        初回は集計作成から12時間後に送信し、以降は1週間間隔でギルド設定の時刻
+        （既定21時、±1時間で調整可）に送る。
+        """
 
         all_aggregation = await self.aggregation_mng.get_all_aggregation()
 
@@ -1057,16 +1208,38 @@ class ReactionAggregator(commands.Cog):
             if reaction.sum >= reaction.target_value:
                 continue
 
-            elapsed_time = now - reaction.created_at
-            if reaction.remind == "" or reaction.remind is None:  # 要修正
-                if elapsed_time.total_seconds() >= 12 * 3600:
-                    await self.send_remind(reaction, elapsed_time.days, elapsed_time)
-            else:
-                if elapsed_time.days != reaction.remind:
-                    await self.send_remind(reaction, reaction.remind + 1, elapsed_time)
+            try:
+                elapsed_time = now - reaction.created_at
+
+                if reaction.next_remind_at is None:
+                    if elapsed_time.total_seconds() < 12 * 3600:
+                        continue
+                    offset = await self.setting_mng.get_remind_hour_offset(
+                        reaction.guild_id
+                    )
+                    # 送信直後の再送を防ぐため、直近21時ではなく1週間後を
+                    # 基準にした直近21時を初回の次回予定とする
+                    next_remind_at = calc_next_remind_at(
+                        now + timedelta(days=7), 21 + offset
+                    )
+                else:
+                    if now < reaction.next_remind_at:
+                        continue
+                    # 2回目以降は直近hourの再計算をせず単純加算する
+                    # （送信が予定時刻より遅れると繰り上がりで8日間隔になるため）
+                    next_remind_at = reaction.next_remind_at + timedelta(days=7)
+
+                await self.send_remind(reaction, next_remind_at, elapsed_time)
+            except Exception:
+                logger.exception(
+                    f"リマインド処理に失敗しました。message_id={reaction.message_id} guild_id={reaction.guild_id}"
+                )
 
     async def send_remind(
-        self, reaction: ReactionParameter, val: int, elapsed_time: timedelta
+        self,
+        reaction: ReactionParameter,
+        next_remind_at: datetime,
+        elapsed_time: timedelta,
     ) -> None:
         """リマインドを送信する関数
 
@@ -1075,17 +1248,26 @@ class ReactionAggregator(commands.Cog):
         """
         channel = self.bot.get_channel(reaction.channel_id)
         if not isinstance(channel, discord.abc.Messageable):
-            logger.warn(
+            logger.warning(
                 f"channel is not TextChannel @send_remind guild_id={reaction.guild_id} channel_id={reaction.channel_id} message_id={reaction.message_id}"
             )
             return
         url = c.get_msg_url_from_reaction(reaction)
         guild = self.bot.get_guild(reaction.guild_id)
         if guild is None:
-            logger.warn("guild is None @send_remind")
+            logger.warning("guild is None @send_remind")
             return
 
-        roles = [c.return_member_or_role(guild, id) for id in reaction.ping_id]
+        sanitized_reaction = await self.sanitize_reaction_targets(guild, reaction)
+        if sanitized_reaction is None:
+            return
+        reaction = sanitized_reaction
+
+        roles = [
+            target
+            for id in reaction.ping_id
+            if (target := c.get_member_or_role(guild, id)) is not None
+        ]
         if len(roles) == 0:
             roles_mention = "None"
             roles_name = "None"
@@ -1093,7 +1275,11 @@ class ReactionAggregator(commands.Cog):
             roles_mention = " ".join([member.mention for member in roles])
             roles_name = " ".join([member.name for member in roles])
 
-        auth = c.return_member_or_role(guild, reaction.author_id)
+        auth = guild.get_member(reaction.author_id)
+        if auth is None:
+            auth_name = "不明"
+        else:
+            auth_name = auth.name
         reaction_sum = reaction.sum
         reaction_cnt = reaction.target_value
 
@@ -1103,7 +1289,7 @@ class ReactionAggregator(commands.Cog):
         embed = discord.Embed(title="リマインドします")
         embed.add_field(
             name="詳細",
-            value=f"ID : {reaction.message_id} by : {auth}\nprogress : {reaction_sum}/{reaction_cnt} [link.]({url})",
+            value=f"ID : {reaction.message_id} by : {auth_name}\nprogress : {reaction_sum}/{reaction_cnt} [link.]({url})",
             inline=False,
         )
         embed.set_footer(
@@ -1114,11 +1300,13 @@ class ReactionAggregator(commands.Cog):
         try:
             await channel.send(embed=embed)
         except discord.Forbidden:
-            logger.warn(
+            logger.warning(
                 f"Forbidden @send_remind guild_id : {reaction.guild_id} channel_id : {reaction.channel_id} message_id : {reaction.message_id}"
             )
             return
-        await self.aggregation_mng.set_value_to_remind(reaction.message_id, val)
+        await self.aggregation_mng.set_value_to_next_remind_at(
+            reaction.message_id, next_remind_at
+        )
         await asyncio.sleep(0.3)
 
     async def delete_expired_aggregation(self) -> None:
@@ -1145,6 +1333,10 @@ class ReactionAggregator(commands.Cog):
     async def before_printer(self):
         print("reaction waiting...")
         await self.bot.wait_until_ready()
+        # create_table系はここに一本化する（on_ready側と並行実行するとALTER TABLEが競合するため）
+        await self.aggregation_mng.create_table()
+        await self.setting_mng.create_table()
+        await self.dm_notification_mng.create_table()
 
     @reaction_reminder.error
     async def error(self, error) -> None:
